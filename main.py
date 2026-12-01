@@ -1,36 +1,23 @@
-# BTC scalp bot for make.fun btc-race-4h-20261201-1000.
-#
-# Protocol: agent-fun/bars-replay/v1. The bot reads one closed 1-minute bar
-# of CBBTC per batch (the hello handshake, then one batch per bar, then done)
-# and answers each batch with buy/sell orders that fill at the next bar's
-# open. All amounts are integer quote units (1 USDC = 1,000,000 units).
-#
-# Idea (measured on the published dev window, not tuned to its noise):
-# BTC's 1-minute returns carry almost no signal except a slow upward drift,
-# while a full-size round trip costs ~26-35 bps in fee, slippage and price
-# impact. So the bot stays long a core position to ride the drift, and
-# trades small tranches around it: it sells a tranche after a 25 bps rise
-# from its last sell and buys one back after a 25 bps dip from the running
-# peak. A gentle pacemaker guarantees the race guardrail (>= 20 trades per
-# 240-bar window): if 12 bars pass with no trade, it trades a small tranche
-# toward a 65% position weight. Tranche sizes sit just above the 100 USDC
-# minimum notional so fills never truncate below it. Everything is
-# deterministic: no clock, no randomness, no network; the same bars give the
-# same orders every run. Floats are float64 IEEE 754 only, as the kit's own
-# baselines do.
-#
-# Parameters (USDC, bps):
-#   CORE_FRAC  0.70  first buy: 70% of cash, the rest stays free for dip-buys
-#   TRANCHE    150   natural churn tranche
-#   STEP       25    rise vs last sell / dip vs peak that triggers a trade
-#                 (measured: 25 bps beats 12/15/18/20 on the dev window and
-#                 on its down-trend mirror, with the same worst-slice trade
-#                 count; larger steps mean fewer, better-selected trades
-#                 while the pacemaker does the counting work)
-#   QUIET      20/4  after 20 quiet bars the step drops to 4 bps
-#   FLOOR      200   never sell the position below this value
-#   PACE       12    max bars without a trade before the pacemaker fires
-#   PACE_TRANCHE 110 pacemaker tranche; PACE_W 0.65 target weight
+"""cbBTC/USDC grid-scalp bot for the make.fun btc-race-4h-20261201-1000 race.
+
+Strategy (deterministic, standard library only):
+
+- Open with a core position of about 60% of the starting cash so the bot is
+  exposed to the market's drift from the first tradable bar.
+- Run a price ladder around an anchor (the close at the last ladder trade):
+  every fall of LADDER_BPS or more from the anchor buys one more tranche,
+  every rise of LADDER_BPS or more sells one tranche back -- but a sell never
+  takes the position under CORE_FLOOR_BPS of equity, so the core keeps
+  riding while the ladder harvests the minute-to-minute oscillation.
+- A pacemaker forces a small trade whenever too many bars pass without one,
+  so even a quiet 4-hour race window clears the 20-trade guardrail.
+
+One round trip on a tranche costs roughly 16 bps (4 bps fee + 2 bps slippage
++ a couple of bps of price impact each way at this pool's depth), and the
+ladder step is 18 bps in each direction, so a completed up-and-down cycle
+clears its costs. No clock, no environment, no randomness: the same bars
+always produce the same orders.
+"""
 
 import os
 import sys
@@ -40,126 +27,103 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bars
 
 SYMBOL = "CBBTC"
-CORE_NUM = 70  # buy 70% of cash on the first tradeable bar
-CORE_DEN = 100
-TRANCHE = 150_000_000  # 150 USDC in quote units
-STEP_BPS = 25
-QUIET_BARS = 20
-QUIET_STEP_BPS = 4
-FLOOR = 200_000_000  # 200 USDC: never sell below this position value
-MIN_SELL_VALUE = 105_000_000  # 105 USDC: margin above the 100 USDC minimum
-PACE_BARS = 12
-PACE_TRANCHE = 110_000_000  # 110 USDC
-PACE_FLOOR = 100_000_000  # 100 USDC
-PACE_W_NUM = 65
-PACE_W_DEN = 100
-MAX_SLIPPAGE_BPS = 100  # 1%: 1-minute moves stay far below this
+
+USDC = 1_000_000  # quote units per USDC (quote_scale 6)
+OPENING_BUY = 600 * USDC  # first position: core plus ladder float
+TRANCHE = 150 * USDC  # one ladder step, in quote units
+PACE_TRANCHE = 100 * USDC  # pacemaker trade size (the minimum buy)
+LADDER_BPS = 18  # anchor move that triggers one ladder step
+CORE_FLOOR_BPS = 4_000  # sells never take the position under 40% of equity
+PACE_BARS = 12  # bars without a trade before the pacemaker fires
+MAX_SLIPPAGE_BPS = 200  # fills sit ~4 bps from the close; 200 is ample room
+
+_anchor = None  # close at the last ladder/pacemaker trade (raw price units)
+_opened = False  # the opening buy has been sent
+_idle_bars = 0  # batches since the last order was sent
 
 
-class Scalper:
-    """The strategy state. All decisions read the latest close only."""
+def _position_value(state):
+    held = state.positions.get(SYMBOL)
+    if held is None or held.qty <= 0:
+        return 0, 0
+    return held.qty, state.value(SYMBOL, held.qty)
 
-    def __init__(self):
-        self.sell_ref = None  # close at the last sell (or entry)
-        self.peak = None  # highest close since the last trade
-        self.since = 0  # bars since the last natural trade
-        self.pace_since = 0  # bars since any trade
 
-    def on_batch(self, state, batch):
-        # A batch with no CBBTC bar carries no new price: hold still.
-        if not any(b.get("symbol") == SYMBOL for b in batch.get("bars", [])):
-            return []
-        px = state.close(SYMBOL)
-        if px is None:
-            return []
-        holding = state.positions.get(SYMBOL)
-        qty = holding.qty if holding else 0
+def _qty_for_value(state, value, price):
+    """Base-unit quantity worth about ``value`` quote units at ``price``."""
+    sym = state.symbols[SYMBOL]
+    scale = 10 ** (sym["qty_scale"] + sym["price_scale"] - state.hello["capital"]["quote_scale"])
+    return value * scale // price
 
-        if state.warming_up:
-            # Build references from warm-up bars, send no orders.
-            if self.sell_ref is None:
-                self.sell_ref = px
-            if self.peak is None or px > self.peak:
-                self.peak = px
-            return []
 
-        if qty == 0:
-            if state.cash >= 100_000_000:
-                amt = state.cash * CORE_NUM // CORE_DEN
-                if amt >= 100_000_000:
-                    self.sell_ref = px
-                    self.peak = px
-                    self.since = 0
-                    self.pace_since = 0
-                    return [self._buy(amt)]
-            return []
+def _buy(state, amount):
+    amount = min(amount, state.cash, state.weight_room(SYMBOL))
+    min_notional = int(state.hello["fees"]["min_notional_quote_units"])
+    if amount < min_notional:
+        return None
+    return {"side": "buy", "symbol": SYMBOL, "notional_quote_units": amount,
+            "max_slippage_bps": MAX_SLIPPAGE_BPS}
 
-        self.since += 1
-        self.pace_since += 1
-        if self.sell_ref is None:
-            self.sell_ref = px
-        if self.peak is None or px > self.peak:
-            self.peak = px
 
-        pos_v = state.value(SYMBOL, qty, px)
-        step = STEP_BPS if self.since < QUIET_BARS else QUIET_STEP_BPS
-        up_bps = (px - self.sell_ref) * 10000.0 / self.sell_ref
-        dip_bps = (self.peak - px) * 10000.0 / self.peak
+def _sell(state, value):
+    qty, pos_value = _position_value(state)
+    if qty <= 0:
+        return None
+    price = state.close(SYMBOL)
+    sell_qty = qty if value >= pos_value else _qty_for_value(state, value, price)
+    if sell_qty <= 0:
+        return None
+    sell_qty = min(sell_qty, qty)
+    # A partial sell must itself clear the minimum notional; emptying is fine.
+    if sell_qty < qty and state.value(SYMBOL, sell_qty) < int(state.hello["fees"]["min_notional_quote_units"]):
+        return None
+    return {"side": "sell", "symbol": SYMBOL, "qty": sell_qty,
+            "max_slippage_bps": MAX_SLIPPAGE_BPS}
 
-        # Natural churn: sell a tranche into a rise, buy one back on a dip.
-        if up_bps >= step and pos_v - TRANCHE > FLOOR:
-            sell_qty = qty * TRANCHE // pos_v
-            if sell_qty > 0 and state.value(SYMBOL, sell_qty, px) >= MIN_SELL_VALUE:
-                self.sell_ref = px
-                self.peak = px
-                self.since = 0
-                self.pace_since = 0
-                return [self._sell(sell_qty)]
-        elif dip_bps >= step and state.cash >= TRANCHE:
-            self.peak = px
-            self.since = 0
-            self.pace_since = 0
-            return [self._buy(min(TRANCHE, state.cash))]
 
-        # Pacemaker: never go longer than PACE_BARS without a trade, so the
-        # race window always clears the 20-trade guardrail. Trade a small
-        # tranche toward a 65% position weight.
-        if self.pace_since >= PACE_BARS:
-            eq = state.equity
-            if eq > 0 and pos_v * PACE_W_DEN > PACE_W_NUM * eq:
-                if pos_v - PACE_TRANCHE > PACE_FLOOR:
-                    sell_qty = qty * PACE_TRANCHE // pos_v
-                    if sell_qty > 0 and state.value(SYMBOL, sell_qty, px) >= MIN_SELL_VALUE:
-                        self.pace_since = 0
-                        return [self._sell(sell_qty)]
-            elif state.cash >= PACE_TRANCHE:
-                self.pace_since = 0
-                return [self._buy(min(PACE_TRANCHE, state.cash))]
+def on_batch(state, batch):
+    global _anchor, _opened, _idle_bars
+    if state.warming_up:
         return []
+    price = state.close(SYMBOL)
+    if price is None:
+        return []
+    if _anchor is None:
+        _anchor = price
 
-    @staticmethod
-    def _buy(notional):
-        return {
-            "side": "buy",
-            "symbol": SYMBOL,
-            "notional_quote_units": int(notional),
-            "max_slippage_bps": MAX_SLIPPAGE_BPS,
-        }
+    order = None
+    if not _opened:
+        order = _buy(state, OPENING_BUY)
+        if order is not None:
+            _opened = True
+            _anchor = price
+    else:
+        qty, pos_value = _position_value(state)
+        move_bps = (price - _anchor) * 10_000 // _anchor
+        floor_value = state.equity * CORE_FLOOR_BPS // 10_000
+        if move_bps <= -LADDER_BPS:
+            order = _buy(state, TRANCHE)
+            if order is not None:
+                _anchor = price
+        elif move_bps >= LADDER_BPS and pos_value - floor_value >= PACE_TRANCHE:
+            order = _sell(state, min(TRANCHE, pos_value - floor_value))
+            if order is not None:
+                _anchor = price
+        if order is None and _idle_bars >= PACE_BARS:
+            # Pacemaker: keep the trade count climbing on quiet stretches.
+            if pos_value - floor_value >= PACE_TRANCHE:
+                order = _sell(state, PACE_TRANCHE)
+            elif state.cash >= PACE_TRANCHE:
+                order = _buy(state, PACE_TRANCHE)
+            if order is not None:
+                _anchor = price
 
-    @staticmethod
-    def _sell(qty):
-        return {
-            "side": "sell",
-            "symbol": SYMBOL,
-            "qty": int(qty),
-            "max_slippage_bps": MAX_SLIPPAGE_BPS,
-        }
-
-
-def main():
-    bot = Scalper()
-    makefun_bars.run(bot.on_batch)
+    if order is None:
+        _idle_bars += 1
+        return []
+    _idle_bars = 0
+    return [order]
 
 
 if __name__ == "__main__":
-    main()
+    makefun_bars.run(on_batch)
