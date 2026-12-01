@@ -9,6 +9,11 @@ Strategy (deterministic, standard library only):
   every rise of LADDER_BPS or more sells one tranche back -- but a sell never
   takes the position under CORE_FLOOR_BPS of equity, so the core keeps
   riding while the ladder harvests the minute-to-minute oscillation.
+  The floor sits at half of equity: with a 60% opening buy, ladder sells
+  can only ever spend the float above the core, never the core itself --
+  a lower floor let sells eat into the core and forced costlier rebuys
+  on the next dip, which the dev-window replay showed cost more than
+  the extra harvesting earned.
 - A pacemaker forces a small trade whenever too many bars pass without one,
   so even a quiet 4-hour race window clears the 20-trade guardrail.
 
@@ -33,7 +38,7 @@ OPENING_BUY = 600 * USDC  # first position: core plus ladder float
 TRANCHE = 150 * USDC  # one ladder step, in quote units
 PACE_TRANCHE = 100 * USDC  # pacemaker trade size (the minimum buy)
 LADDER_BPS = 18  # anchor move that triggers one ladder step
-CORE_FLOOR_BPS = 4_000  # sells never take the position under 40% of equity
+CORE_FLOOR_BPS = 5_000  # sells never take the position under 50% of equity
 PACE_BARS = 12  # bars without a trade before the pacemaker fires
 MAX_SLIPPAGE_BPS = 200  # fills sit ~4 bps from the close; 200 is ample room
 
